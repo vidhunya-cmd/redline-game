@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="utf-8">
+    <title>Redline Amphitheater</title>
+    <style>
+        html,
+        body {
+            margin: 0;
+            background: #050308;
+            color: #bbb;
+            font-family: monospace
+        }
+
+        canvas {
+            display: block;
+            margin: 0 auto;
+            max-width: 100%;
+            background: #000
+        }
+    </style>
+</head>
+
+<body><canvas id="c" width="900" height="560"></canvas>
+    <script>
+        // PHASE 1: configuration constants
+        const W = 900, H = 560, REDLINE = 100, HEAT_MAX = 3, STRIKE_DROP = 40, STRIKE_CD = 0.25, STRIKE_RANGE = 130, PSPEED = 260, BEAT = 1.2;
+
+        // PHASE 2: canvas and context setup
+        const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+
+        // PHASE 3: level definitions (stage 1 is calm, stage 2 adds tides and dampeners)
+        const LEVELS = [
+            { name: 'STAGE I - THE QUIET TIERS', nodes: [[300, 300], [600, 300]], time: 60, base: 4.5, tide: 0, damp: [] },
+            {
+                name: 'STAGE II - THE FIRST TIDE', nodes: [[220, 260], [450, 260], [680, 260]], time: 75, base: 4.5, tide: 8,
+                damp: [{ y: 400, x0: 120, x1: 780, s: 110, ph: 0 }]
+            },
+            {
+                name: 'STAGE III - THE DROWNED CHORUS', nodes: [[210, 240], [450, 240], [690, 240], [450, 410]], time: 90, base: 4.5, tide: 7,
+                damp: [{ y: 330, x0: 120, x1: 780, s: 120, ph: 0 }, { y: 170, x0: 120, x1: 780, s: 150, ph: .4 }]
+            },
+            {
+                name: 'STAGE IV - THE HOLLOW BEAT', nodes: [[210, 240], [450, 240], [690, 240], [450, 410]], time: 105, base: 5, tide: 6,
+                damp: [{ y: 330, x0: 120, x1: 780, s: 120, ph: 0 }, { y: 170, x0: 120, x1: 780, s: 150, ph: .4 }, { y: 480, x0: 120, x1: 780, s: 100, ph: .7 }]
+            },
+            {
+                name: 'STAGE V - THE LAST CRESCENDO', nodes: [[170, 230], [450, 200], [730, 230], [300, 400], [600, 400]], time: 120, base: 5, tide: 5,
+                damp: [{ y: 320, x0: 100, x1: 800, s: 130, ph: 0 }, { y: 130, x0: 100, x1: 800, s: 160, ph: .3 }, { y: 490, x0: 100, x1: 800, s: 110, ph: .6 }, { y: 270, x0: 100, x1: 800, s: 90, ph: .85 }]
+            }
+        ];
+
+        // PHASE 4: global game state
+        let S = {}, levelIndex = 0; const best = [0, 0, 0, 0, 0];
+
+        // PHASE 5: keyboard and mouse input
+        // note: keys holds held-key state and click holds the latest mouse press
+        const keys = {}; let click = null, actx = null;
+        addEventListener('keydown', e => {
+            keys[e.code] = true; initAudio();
+            if (e.code === 'KeyR') loadLevel(levelIndex);
+            if (e.code === 'KeyC' && S.state === 'lose') resumeCheckpoint();
+            if (e.code === 'Enter' && S.state === 'win') { levelIndex++; loadLevel(levelIndex); }
+            if (e.code === 'Enter' && S.state === 'victory') { levelIndex = 0; loadLevel(0); }
+            if (e.code === 'Space') e.preventDefault();
+        });
+        addEventListener('keyup', e => keys[e.code] = false);
+        cv.addEventListener('mousedown', e => {
+            initAudio(); const r = cv.getBoundingClientRect();
+            click = { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height };
+        });
+
+        // PHASE 6: audio feedback with WebAudio
+        function initAudio() { if (!actx) try { actx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { } }
+        // note: tone is a tiny helper that plays one short oscillator blast
+        function tone(f, d, v) {
+            if (!actx) return; const o = actx.createOscillator(), g = actx.createGain();
+            o.frequency.value = f; o.type = 'triangle'; g.gain.value = v || 0.15;
+            g.gain.exponentialRampToValueAtTime(0.001, actx.currentTime + d); o.connect(g); g.connect(actx.destination); o.start(); o.stop(actx.currentTime + d);
+        }
+
+        // PHASE 7: level loading and instant restart
+        // note: restarting rebuilds all state from the level definition
+        function loadLevel(i) {
+            const L = LEVELS[i];
+            S = {
+                cp: 0, snap: null, state: 'play', t: 0, L: L, timeLeft: L.time, heat: 0, tideDir: 1, tideT: 0, shake: 0, stun: 0, inv: 0, cd: 0, msg: '', msgT: 0,
+                player: { x: W / 2, y: 330, tx: null, ty: null },
+                wheels: L.nodes.map((n, k) => ({ x: n[0], y: n[1], w: 25 + k * 4, ang: 0 })),
+                damps: L.damp.map(d => ({ ...d, x: d.x0, dir: 1 }))
+            };
+        }
+
+        // PHASE 8: tide system flips ebb and flood on a timer
+        function updateTide(dt) {
+            if (!S.L.tide) return; S.tideT += dt;
+            if (S.tideT >= S.L.tide) { S.tideT = 0; S.tideDir *= -1; S.msg = S.tideDir > 0 ? 'THE EBB PULLS...' : 'THE FLOOD TURNS...'; S.msgT = 2; tone(70, 0.8, 0.2); }
+        }
+
+        // PHASE 9: flywheel physics with tide-driven acceleration
+        // note: each node is pushed up or down by the tide depending on its index parity
+        function updateWheels(dt) {
+            const amp = S.L.tide ? 0.6 : 0;
+            S.wheels.forEach((f, i) => {
+                const push = S.L.base * (1 + amp * S.tideDir * (i % 2 ? -1 : 1));
+                f.w = Math.max(0, f.w + push * dt); f.ang += f.w * dt * 0.12;
+            });
+        }
+
+        // PHASE 10: coupling pulls connected flywheels toward the mean speed
+        function applyCoupling(dt) {
+            const n = S.wheels.length, sum = S.wheels.reduce((a, f) => a + f.w, 0);
+            S.wheels.forEach(f => { const avgOthers = (sum - f.w) / (n - 1); f.w += 0.35 * (avgOthers - f.w) * dt; });
+        }
+
+        // PHASE 11: player movement via keys or mouse target
+        function movePlayer(dt) {
+            const p = S.player; if (S.stun > 0) return; let dx = 0, dy = 0;
+            if (keys.KeyA || keys.ArrowLeft) dx--; if (keys.KeyD || keys.ArrowRight) dx++;
+            if (keys.KeyW || keys.ArrowUp) dy--; if (keys.KeyS || keys.ArrowDown) dy++;
+            if (dx || dy) { p.tx = null; } else if (p.tx !== null) {
+                const ax = p.tx - p.x, ay = p.ty - p.y, d = Math.hypot(ax, ay);
+                if (d < 6) p.tx = null; else { dx = ax / d; dy = ay / d; }
+            }
+            const m = Math.hypot(dx, dy) || 1; p.x = Math.min(W - 20, Math.max(20, p.x + dx / m * PSPEED * dt * (dx || dy ? 1 : 0)));
+            p.y = Math.min(H - 20, Math.max(20, p.y + dy / m * PSPEED * dt * (dx || dy ? 1 : 0)));
+        }
+
+        // PHASE 12: mallet strike lowers the pitch of the nearest flywheel
+        function tryStrike() {
+            if (S.cd > 0 || S.stun > 0) return; let best = null, bd = 1e9;
+            S.wheels.forEach(f => { const d = Math.hypot(f.x - S.player.x, f.y - S.player.y); if (d < bd) { bd = d; best = f; } });
+            if (best && bd <= STRIKE_RANGE) { best.w = Math.max(0, best.w - STRIKE_DROP); S.cd = STRIKE_CD; best.flash = 0.2; tone(180 + best.w, 0.25, 0.2); }
+        }
+
+        // PHASE 13: off-beat acoustic dampeners patrol the amphitheater
+        function updateDampers(dt) {
+            S.damps.forEach(d => {
+                d.x += d.dir * d.s * dt;
+                if (d.x > d.x1) { d.x = d.x1; d.dir = -1; } if (d.x < d.x0) { d.x = d.x0; d.dir = 1; }
+            });
+        }
+        // note: a dampener is lethal only during the off-beat half of each beat
+        function dampActive(d) { return ((S.t / BEAT) + d.ph) % 1 > 0.5; }
+
+        // PHASE 14: sprite collision between player and active dampeners
+        function checkCollisions() {
+            if (S.inv > 0) return;
+            for (const d of S.damps) {
+                if (dampActive(d) && Math.hypot(d.x - S.player.x, d.y - S.player.y) < 36) {
+                    S.stun = 1.0; S.inv = 2; S.shake = 0.5; S.msg = 'THE SILENCE SWALLOWS YOU'; S.msgT = 1.5; tone(50, 0.6, 0.3); break;
+                }
+            }
+        }
+
+        // PHASE 15: redline check accumulates heat while any wheel is over the limit
+        // note: heat drains slowly so brief spikes are forgiven on this easy difficulty
+        function checkRedline(dt) {
+            const over = S.wheels.some(f => f.w >= REDLINE);
+            S.heat = over ? S.heat + dt : Math.max(0, S.heat - dt * 0.8);
+        }
+
+        // PHASE 16: win and lose resolution
+        function saveCheckpoint() { S.snap = { w: S.wheels.map(f => Math.min(f.w, 60)), timeLeft: S.timeLeft, t: S.t, tideDir: S.tideDir, tideT: S.tideT, px: S.player.x, py: S.player.y }; }
+        function resumeCheckpoint() {
+            if (!S.snap) { loadLevel(levelIndex); return; } const k = S.snap;
+            S.wheels.forEach((f, i) => f.w = k.w[i]); S.timeLeft = k.timeLeft; S.t = k.t; S.tideDir = k.tideDir; S.tideT = k.tideT;
+            S.player.x = k.px; S.player.y = k.py; S.player.tx = null; S.heat = 0; S.stun = 0; S.inv = 2; S.cd = 0; S.state = 'play'; S.msg = 'RESUMED AT CHECKPOINT ' + S.cp; S.msgT = 1.5;
+        }
+        function checkGoals() {
+            const need = Math.min(6, Math.floor((1 - Math.max(0, S.timeLeft) / S.L.time) * 6));
+            while (S.cp < need) { S.cp++; best[levelIndex] = Math.max(best[levelIndex], S.cp); saveCheckpoint(); S.msg = 'CHECKPOINT ' + S.cp + '/6 REACHED'; S.msgT = 1.5; tone(520, 0.3, 0.15); }
+        }
+        function resolveEnd() {
+            if (S.heat >= HEAT_MAX) { S.state = 'lose'; tone(40, 1.2, 0.3); }
+            else if (S.timeLeft <= 0) { S.state = levelIndex === LEVELS.length - 1 ? 'victory' : 'win'; tone(440, 0.6, 0.2); }
+        }
+
+        // PHASE 17: background rendering (tiers, tide water, vignette)
+        function drawBackground() {
+            ctx.fillStyle = '#07040c'; ctx.fillRect(0, 0, W, H);
+            for (let r = 0; r < 7; r++) {
+                ctx.strokeStyle = 'rgba(120,90,160,' + (0.05 + r * 0.02) + ')'; ctx.lineWidth = 2;
+                ctx.beginPath(); ctx.arc(W / 2, H + 120, 200 + r * 55, Math.PI, 2 * Math.PI); ctx.stroke();
+            }
+            if (S.L.tide) {
+                ctx.fillStyle = S.tideDir > 0 ? 'rgba(30,70,110,0.25)' : 'rgba(90,30,50,0.25)';
+                const off = (S.t * 60 * S.tideDir) % 60; for (let x = -60; x < W + 60; x += 60) { ctx.fillRect(x + off, H - 30, 40, 4); ctx.fillRect(x + off + 20, H - 18, 40, 4); }
+            }
+        }
+
+        // PHASE 18: entity rendering (flywheels, dampeners, player)
+        function drawEntities() {
+            S.wheels.forEach(f => {
+                const hot = f.w / REDLINE;
+                ctx.save(); ctx.translate(f.x, f.y); ctx.fillStyle = '#14101c'; ctx.beginPath(); ctx.arc(0, 0, 48, 0, 7); ctx.fill();
+                ctx.strokeStyle = hot > 0.8 ? '#ff2a3a' : (f.flash > 0 ? '#fff' : '#8a6fc0'); ctx.lineWidth = 4; ctx.stroke();
+                ctx.rotate(f.ang); ctx.strokeStyle = '#5a4a78'; ctx.lineWidth = 3;
+                for (let k = 0; k < 4; k++) { ctx.rotate(Math.PI / 2); ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(0, 40); ctx.stroke(); }
+                ctx.restore();
+                ctx.fillStyle = hot > 0.8 ? '#ff2a3a' : '#cfc0ff'; ctx.font = '14px monospace'; ctx.textAlign = 'center';
+                ctx.fillText(Math.round(f.w) + ' / ' + REDLINE, f.x, f.y + 72);
+                ctx.fillStyle = '#222'; ctx.fillRect(f.x - 40, f.y + 78, 80, 6); ctx.fillStyle = hot > 0.8 ? '#ff2a3a' : '#7a5fc0';
+                ctx.fillRect(f.x - 40, f.y + 78, 80 * Math.min(1, hot), 6);
+            });
+            S.damps.forEach(d => {
+                const on = dampActive(d); ctx.fillStyle = on ? 'rgba(255,40,60,0.85)' : 'rgba(60,60,80,0.35)';
+                ctx.beginPath(); ctx.arc(d.x, d.y, on ? 26 : 18, 0, 7); ctx.fill(); ctx.strokeStyle = '#000'; ctx.lineWidth = 3;
+                ctx.beginPath(); ctx.arc(d.x - 8, d.y - 4, 4, 0, 7); ctx.arc(d.x + 8, d.y - 4, 4, 0, 7); ctx.stroke();
+            });
+            const p = S.player; ctx.save(); ctx.translate(p.x, p.y); ctx.globalAlpha = S.inv > 0 && Math.floor(S.t * 10) % 2 ? 0.4 : 1;
+            ctx.fillStyle = S.stun > 0 ? '#777' : '#e8dcc0'; ctx.beginPath(); ctx.arc(0, 0, 14, 0, 7); ctx.fill();
+            ctx.strokeStyle = '#c9a060'; ctx.lineWidth = 5; ctx.beginPath(); ctx.moveTo(8, -6); ctx.lineTo(24, -22); ctx.stroke(); ctx.restore();
+        }
+
+        // PHASE 19: HUD, messages and horror overlay
+        function drawHUD() {
+            ctx.textAlign = 'left'; ctx.fillStyle = '#cfc0ff'; ctx.font = '16px monospace';
+            ctx.fillText(S.L.name, 14, 24); ctx.fillText('CHECKPOINT ' + S.cp + '/6  |  GOALS ' + best.reduce((a, b) => a + b, 0) + '/30', 14, H - 30);
+            ctx.fillText('SURVIVE: ' + Math.max(0, S.timeLeft).toFixed(1) + 's', 14, 46);
+            if (S.L.tide) { ctx.fillStyle = S.tideDir > 0 ? '#6ab0ff' : '#ff7a8a'; ctx.fillText('TIDE: ' + (S.tideDir > 0 ? 'EBB >>>' : '<<< FLOOD') + '  (' + (S.L.tide - S.tideT).toFixed(1) + 's)', 14, 68); }
+            ctx.fillStyle = '#222'; ctx.fillRect(W - 214, 14, 200, 12); ctx.fillStyle = '#ff2a3a'; ctx.fillRect(W - 214, 14, 200 * Math.min(1, S.heat / HEAT_MAX), 12);
+            ctx.fillStyle = '#bbb'; ctx.textAlign = 'right'; ctx.fillText('OVERHEAT', W - 14, 44);
+            ctx.textAlign = 'center'; ctx.fillStyle = '#8a7aa8'; ctx.font = '12px monospace';
+            ctx.fillText('WASD/Arrows or click to move | SPACE or click near a flywheel to strike | R restart | C resume after loss', W / 2, H - 8);
+            if (S.msgT > 0) { ctx.fillStyle = 'rgba(255,90,110,' + Math.min(1, S.msgT) + ')'; ctx.font = '24px monospace'; ctx.fillText(S.msg, W / 2, 110); }
+            const g = ctx.createRadialGradient(W / 2, H / 2, 150, W / 2, H / 2, 520); g.addColorStop(0, 'rgba(0,0,0,0)');
+            g.addColorStop(1, 'rgba(0,0,0,' + (0.75 + 0.1 * Math.sin(S.t * 8) * S.heat) + ')'); ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+            if (S.heat > 0) { ctx.fillStyle = 'rgba(255,0,20,' + (S.heat / HEAT_MAX * 0.25) + ')'; ctx.fillRect(0, 0, W, H); }
+        }
+        // note: overlay for win, lose and victory screens
+        function drawEnd() {
+            const t = {
+                win: ['STAGE CLEARED', 'Press ENTER for the next stage | R to replay'],
+                lose: ['THE FLYWHEELS SCREAM', 'Press C to resume at last checkpoint | R to restart stage'], victory: ['THE AMPHITHEATER FALLS SILENT', 'You survived all five stages | ENTER to play again']
+            }[S.state];
+            ctx.fillStyle = 'rgba(0,0,0,0.75)'; ctx.fillRect(0, 0, W, H); ctx.textAlign = 'center';
+            ctx.fillStyle = S.state === 'lose' ? '#ff2a3a' : '#cfc0ff'; ctx.font = '36px monospace'; ctx.fillText(t[0], W / 2, H / 2 - 10);
+            ctx.fillStyle = '#bbb'; ctx.font = '18px monospace'; ctx.fillText(t[1], W / 2, H / 2 + 30);
+        }
+
+        // PHASE 20: main loop, update order and render order
+        let last = performance.now();
+        function frame(now) {
+            const dt = Math.min(0.05, (now - last) / 1000); last = now;
+            if (S.state === 'play') {
+                S.t += dt; S.timeLeft -= dt; S.cd = Math.max(0, S.cd - dt); S.stun = Math.max(0, S.stun - dt);
+                S.inv = Math.max(0, S.inv - dt); S.msgT = Math.max(0, S.msgT - dt); S.shake = Math.max(0, S.shake - dt);
+                S.wheels.forEach(f => { if (f.flash > 0) f.flash -= dt; });
+                if (click) {
+                    const near = S.wheels.some(f => Math.hypot(f.x - click.x, f.y - click.y) < 60);
+                    if (near && S.wheels.some(f => Math.hypot(f.x - S.player.x, f.y - S.player.y) <= STRIKE_RANGE)) tryStrike();
+                    else { S.player.tx = click.x; S.player.ty = click.y; } click = null;
+                }
+                if (keys.Space) tryStrike();
+                updateTide(dt); updateWheels(dt); applyCoupling(dt); movePlayer(dt); updateDampers(dt);
+                checkCollisions(); checkRedline(dt); checkGoals(); resolveEnd();
+            }
+            // note: screen shake offsets the whole scene while the player is stunned
+            ctx.save(); if (S.shake > 0) ctx.translate((Math.random() - .5) * 10, (Math.random() - .5) * 10);
+            drawBackground(); drawEntities(); drawHUD(); ctx.restore();
+            if (S.state !== 'play') drawEnd();
+            requestAnimationFrame(frame);
+        }
+        // note: start on stage one
+        loadLevel(0);
+        // note: begin the loop
+        requestAnimationFrame(frame);
+    </script>
+</body>
+
+</html>
